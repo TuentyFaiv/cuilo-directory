@@ -1,0 +1,91 @@
+# Checks every listing pull request with a pinned, signature-checked cuilo release. This job has a read-only token,
+# never runs code from the pull request, and only reads its files as data; its verdict, with the commit of main it
+# checked against, is an artifact the Merge workflow reads. See SECURITY.md.
+name: Check listings
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  CUILO_VERSION: 2.0.0-alpha.2
+  # SHA-256 of install/install.sh at the tag v$CUILO_VERSION of TuentyFaiv/cuilo; change it with CUILO_VERSION.
+  INSTALL_SH_SHA256: ccb9860353cc3055eb4843842bd073f1ef8c028d0df8d8e3465a80911cce862c
+  CUILO_UPDATES: "off"
+
+jobs:
+  check:
+    name: Check listings
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read # check out the pull request and its base
+    steps:
+      - name: Check out the pull request merged into main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: head
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Find the commit of main it merges into
+        id: base
+        run: echo "sha=$(git -C head rev-parse HEAD^1)" >> "$GITHUB_OUTPUT"
+
+      - name: Check out main at that commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.base.outputs.sha }}
+          path: base
+          persist-credentials: false
+
+      - name: Install cuilo, checking the install script's hash and the binary's signature
+        run: |
+          set -eu
+          sudo apt-get update -qq
+          sudo apt-get install --yes --no-install-recommends minisign > /dev/null
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --output "$RUNNER_TEMP/install.sh" \
+            "https://raw.githubusercontent.com/TuentyFaiv/cuilo/v$CUILO_VERSION/install/install.sh"
+          echo "$INSTALL_SH_SHA256  $RUNNER_TEMP/install.sh" | sha256sum --check --strict
+          CUILO_INSTALL="$RUNNER_TEMP/cuilo" CUILO_REQUIRE_SIGNATURE=1 sh "$RUNNER_TEMP/install.sh"
+
+      - name: Check the listings
+        env:
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          # Empty when the branch's repository is gone, which the check sends to review.
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_SHA: ${{ steps.base.outputs.sha }}
+          # Read-only; raises the GitHub API rate limit for listing tags and organization members.
+          GITHUB_TOKEN: ${{ github.token }}
+          CUILO_CONFIG_DIR: ${{ runner.temp }}/cuilo-config
+          CUILO_CACHE_DIR: ${{ runner.temp }}/cuilo-cache
+        run: |
+          set -eu
+          mkdir -p "$CUILO_CONFIG_DIR" "$RUNNER_TEMP/verdict"
+          printf '[auth."github.com"]\nenv = "GITHUB_TOKEN"\n' > "$CUILO_CONFIG_DIR/config.toml"
+          printf '%s\n' "$NUMBER" > "$RUNNER_TEMP/verdict/pr"
+          printf '%s\n' "$HEAD_SHA" > "$RUNNER_TEMP/verdict/head"
+          printf '%s\n' "$BASE_SHA" > "$RUNNER_TEMP/verdict/base"
+          status=0
+          "$RUNNER_TEMP/cuilo/bin/cuilo" --json --root head directory check --base base --author "$AUTHOR" \
+            --head-repo "$HEAD_REPO" > "$RUNNER_TEMP/verdict/verdict.json" || status=$?
+          jq -r '"Verdict: \(.verdict)", (.findings[] | "- \(.verdict) `\(.path)`: \(.message)")' \
+            "$RUNNER_TEMP/verdict/verdict.json" >> "$GITHUB_STEP_SUMMARY" || true
+          exit "$status"
+
+      - name: Keep the verdict for the Merge workflow
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verdict
+          path: ${{ runner.temp }}/verdict/
+          retention-days: 3
+          if-no-files-found: ignore

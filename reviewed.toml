@@ -1,0 +1,7 @@
+# The packs the directory's maintainer reviewed, each with the key it was reviewed with. Only the maintainer changes
+# this file (see .github/CODEOWNERS). A listing whose `signer` differs from the key here is Signed, not Reviewed.
+schema_version = 1
+
+# [[packs]]
+# id = "acme/acme-ui"
+# signer = "RWQ…"

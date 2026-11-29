@@ -1,0 +1,141 @@
+# Builds index.json from main's listings with a pinned, signature-checked cuilo release, commits it to the `index`
+# branch when it changed, and rebuilds cuilo.dev. A daily run picks up new tags of listings with a `github` source.
+# See SECURITY.md.
+name: Build the index
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: "17 5 * * *"
+
+permissions: {}
+
+concurrency:
+  group: index
+  cancel-in-progress: false
+
+env:
+  CUILO_VERSION: 2.0.0-alpha.2
+  # SHA-256 of install/install.sh at the tag v$CUILO_VERSION of TuentyFaiv/cuilo; change it with CUILO_VERSION.
+  INSTALL_SH_SHA256: ccb9860353cc3055eb4843842bd073f1ef8c028d0df8d8e3465a80911cce862c
+  CUILO_UPDATES: "off"
+
+jobs:
+  build:
+    name: Build index.json
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read # check out main
+    steps:
+      - name: Check out main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          path: listings-checkout
+          persist-credentials: false
+
+      - name: Install cuilo, checking the install script's hash and the binary's signature
+        run: |
+          set -eu
+          sudo apt-get update -qq
+          sudo apt-get install --yes --no-install-recommends minisign > /dev/null
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --output "$RUNNER_TEMP/install.sh" \
+            "https://raw.githubusercontent.com/TuentyFaiv/cuilo/v$CUILO_VERSION/install/install.sh"
+          echo "$INSTALL_SH_SHA256  $RUNNER_TEMP/install.sh" | sha256sum --check --strict
+          CUILO_INSTALL="$RUNNER_TEMP/cuilo" CUILO_REQUIRE_SIGNATURE=1 sh "$RUNNER_TEMP/install.sh"
+
+      - name: Build the index
+        env:
+          # Read-only; raises the GitHub API rate limit for listing tags.
+          GITHUB_TOKEN: ${{ github.token }}
+          CUILO_CONFIG_DIR: ${{ runner.temp }}/cuilo-config
+          CUILO_CACHE_DIR: ${{ runner.temp }}/cuilo-cache
+        run: |
+          set -eu
+          mkdir -p "$CUILO_CONFIG_DIR" "$RUNNER_TEMP/index"
+          printf '[auth."github.com"]\nenv = "GITHUB_TOKEN"\n' > "$CUILO_CONFIG_DIR/config.toml"
+          commit="$(git -C listings-checkout rev-parse HEAD)"
+          "$RUNNER_TEMP/cuilo/bin/cuilo" --root listings-checkout directory index \
+            --commit "$commit" --out "$RUNNER_TEMP/index/index.json"
+
+      - name: Keep the index for publishing
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: index
+          path: ${{ runner.temp }}/index/index.json
+          retention-days: 3
+          if-no-files-found: error
+
+  publish:
+    name: Publish to the index branch
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # commit index.json to the `index` branch
+    outputs:
+      changed: ${{ steps.publish.outputs.changed }}
+    steps:
+      - name: Download the index
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: index
+          path: ${{ runner.temp }}/index
+
+      - name: Commit index.json to the index branch when it changed
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          INDEX: ${{ runner.temp }}/index/index.json
+        run: |
+          set -eu
+          current="$(gh api "repos/$REPOSITORY/git/ref/heads/index" --jq .object.sha 2> /dev/null || true)"
+          if [ -n "$current" ]; then
+            gh api -H "Accept: application/vnd.github.raw+json" "repos/$REPOSITORY/contents/index.json?ref=$current" \
+              > "$RUNNER_TEMP/published.json" || true
+            if cmp -s "$RUNNER_TEMP/published.json" "$INDEX"; then
+              echo "index.json did not change."
+              echo "changed=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          blob="$(jq -n --rawfile content "$INDEX" '{content: $content, encoding: "utf-8"}' |
+            gh api "repos/$REPOSITORY/git/blobs" --input - --jq .sha)"
+          tree="$(jq -n --arg blob "$blob" '{tree: [{path: "index.json", mode: "100644", type: "blob", sha: $blob}]}' |
+            gh api "repos/$REPOSITORY/git/trees" --input - --jq .sha)"
+          parents="$(jq -n --arg parent "$current" 'if $parent == "" then [] else [$parent] end')"
+          message="Index of main at $(jq -r '.commit // "an unknown commit"' "$INDEX")"
+          commit="$(jq -n --arg tree "$tree" --arg message "$message" --argjson parents "$parents" \
+            '{message: $message, tree: $tree, parents: $parents}' |
+            gh api "repos/$REPOSITORY/git/commits" --input - --jq .sha)"
+          if [ -n "$current" ]; then
+            gh api --method PATCH "repos/$REPOSITORY/git/refs/heads/index" -f sha="$commit" > /dev/null
+          else
+            gh api --method POST "repos/$REPOSITORY/git/refs" -f ref=refs/heads/index -f sha="$commit" > /dev/null
+          fi
+          echo "Published index.json as $commit."
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    name: Rebuild cuilo.dev
+    needs: publish
+    if: needs.publish.outputs.changed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: cuilo-dev
+    permissions: {}
+    steps:
+      - name: Call the Workers Builds deploy hook
+        env:
+          DEPLOY_HOOK: ${{ secrets.CUILO_DEV_DEPLOY_HOOK }}
+        run: |
+          set -eu
+          if [ -z "$DEPLOY_HOOK" ]; then
+            echo "::warning::CUILO_DEV_DEPLOY_HOOK is not set in the cuilo-dev environment; cuilo.dev was not rebuilt."
+            exit 0
+          fi
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --max-time 30 --request POST "$DEPLOY_HOOK" > /dev/null

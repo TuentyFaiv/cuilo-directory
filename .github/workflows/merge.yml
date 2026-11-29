@@ -1,0 +1,92 @@
+# Merges a listing pull request that the Check listings workflow found ready to merge on its own. This workflow runs
+# from main with write access, so it never checks out or runs anything from the pull request: it reads the verdict
+# artifact as data, asks GitHub itself which files the pull request changes, which commit it is at, which repository
+# its branch is in and where main is, and merges only that commit. See SECURITY.md.
+name: Merge checked listings
+
+on:
+  # zizmor: ignore[dangerous-triggers] runs main's copy on the check's verdict and never runs pull request code
+  workflow_run:
+    workflows: [Check listings]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: merge-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+
+jobs:
+  merge:
+    name: Merge
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.path == '.github/workflows/check.yml'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: write # read the check's verdict artifact, and start the Build the index workflow
+      contents: write # merge the pull request
+      pull-requests: write # merge the pull request
+    steps:
+      - name: Download the verdict
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: verdict
+          path: ${{ runner.temp }}/verdict
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+
+      - name: Merge when the pull request changes only listings, from its author's own branch, and every check passed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          VERDICT: ${{ runner.temp }}/verdict
+        run: |
+          set -eu
+          number="$(head -c 16 "$VERDICT/pr" | tr -d '[:space:]')"
+          case "$number" in
+          '' | *[!0-9]*)
+            echo "::error::the verdict names no pull request"
+            exit 1
+            ;;
+          esac
+          pull="$(gh api "repos/$REPOSITORY/pulls/$number")"
+          state="$(printf '%s' "$pull" | jq -r .state)"
+          head="$(printf '%s' "$pull" | jq -r .head.sha)"
+          base="$(printf '%s' "$pull" | jq -r .base.ref)"
+          if [ "$state" != open ] || [ "$base" != main ] || [ "$head" != "$HEAD_SHA" ]; then
+            echo "Pull request $number is closed, targets another branch or moved on since the check; nothing merged."
+            exit 0
+          fi
+          files="$(gh api --paginate "repos/$REPOSITORY/pulls/$number/files" --jq '.[] | .filename, (.previous_filename // empty)')"
+          if [ -z "$files" ] || printf '%s\n' "$files" | grep -qv '^listings/'; then
+            echo "Pull request $number changes files outside listings/; the maintainer reviews it."
+            exit 0
+          fi
+          own_branch="$(printf '%s' "$pull" | jq -r --arg repository "$REPOSITORY" '
+            (.head.repo.full_name // "" | ascii_downcase) == ($repository | ascii_downcase)
+            or (.head.repo.owner.login // "" | ascii_downcase) == (.user.login | ascii_downcase)')"
+          if [ "$own_branch" != true ]; then
+            echo "Pull request $number comes from a branch its author does not own; the maintainer reviews it."
+            exit 0
+          fi
+          verdict="$(jq -r .verdict "$VERDICT/verdict.json")"
+          if [ "$verdict" != merge ]; then
+            echo "The check's verdict is \`$verdict\`; the maintainer reviews pull request $number."
+            exit 0
+          fi
+          checked="$(head -c 64 "$VERDICT/base" | tr -d '[:space:]')"
+          if ! printf '%s\n' "$checked" | grep -Eqx '[0-9a-f]{40}'; then
+            echo "::error::the verdict names no commit of main"
+            exit 1
+          fi
+          main="$(gh api "repos/$REPOSITORY/git/ref/heads/main" --jq .object.sha)"
+          if [ "$main" != "$checked" ]; then
+            echo "main moved to $main after the check of pull request $number, which read $checked; nothing merged. Its next check decides."
+            exit 0
+          fi
+          gh pr merge "$number" --repo "$REPOSITORY" --squash --match-head-commit "$HEAD_SHA"
+          gh workflow run index.yml --repo "$REPOSITORY" --ref main

@@ -1,0 +1,6 @@
+# Every change needs the maintainer's review: the workflows, reviewed.toml and these docs.
+* @TuentyFaiv
+
+# Listings have no owner: the Check listings workflow verifies them, and the Merge workflow merges the pull requests
+# that pass. Branch protection must require code owner reviews for this split to hold.
+/listings/

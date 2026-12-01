@@ -93,7 +93,15 @@ jobs:
           INDEX: ${{ runner.temp }}/index/index.json
         run: |
           set -eu
-          current="$(gh api "repos/$REPOSITORY/git/ref/heads/index" --jq .object.sha 2> /dev/null || true)"
+          failure="$RUNNER_TEMP/ref-error.txt"
+          # On an error, gh prints the response body to stdout; only a 404, before the first run, means no branch yet.
+          if ! current="$(gh api "repos/$REPOSITORY/git/ref/heads/index" --jq .object.sha 2> "$failure")"; then
+            if ! grep -q "HTTP 404" "$failure"; then
+              cat "$failure" >&2
+              exit 1
+            fi
+            current=""
+          fi
           if [ -n "$current" ]; then
             gh api -H "Accept: application/vnd.github.raw+json" "repos/$REPOSITORY/contents/index.json?ref=$current" \
               > "$RUNNER_TEMP/published.json" || true

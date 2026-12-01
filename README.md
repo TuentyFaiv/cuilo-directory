@@ -76,7 +76,9 @@ These steps are for the maintainer, once.
      approves.
    - Fork pull request workflows: require approval for **first-time contributors who are new to GitHub**, or for all
      first-time contributors if spam becomes a problem; the check is read-only either way.
-4. **Ruleset for `main`** (Settings → Rules → Rulesets), with no bypass list:
+4. **Ruleset for `main`** (Settings → Rules → Rulesets), with you as its only bypass, **for pull requests only**. As
+   the sole code owner you cannot approve your own pull requests, so the bypass lets you merge them; pushes straight to
+   `main` stay blocked for everyone:
    - Require a pull request before merging, with **0** required approvals and **Require review from Code Owners** on.
      CODEOWNERS owns everything except `listings/`, so any change outside it needs your review.
    - Require status checks to pass: **Check listings**.
